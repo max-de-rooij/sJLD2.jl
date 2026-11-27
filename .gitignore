@@ -1,0 +1,19 @@
+# Julia
+Manifest.toml
+/docs/build/
+
+# Holds registered key-file paths and the default key label: personal, never commit
+LocalPreferences.toml
+
+# Never commit data or real keys. Only the public test fixtures are allowed.
+*.jld2
+*.sjld2
+*.sjld2key
+!test/fixtures/*.sjld2
+!test/fixtures/*.sjld2key
+
+# Atomic-write temporaries
+.*.tmp-*
+
+DESIGN.md
+spike

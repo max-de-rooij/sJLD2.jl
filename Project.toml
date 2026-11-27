@@ -1,0 +1,27 @@
+name = "sJLD2"
+uuid = "c6b4b23f-5680-44dc-b73b-3a5dd6d04261"
+version = "0.1.0"
+authors = ["Max de Rooij <m.d.rooij@tue.nl>"]
+
+[deps]
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+FileIO = "5789e2e9-d7fb-5bc7-8068-2c6fae9b9549"
+JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
+OpenSSL_jll = "458c3c95-2e84-50aa-8efc-19380b2a3a95"
+Preferences = "21216c6a-2e73-6563-6e65-726566657250"
+libsodium_jll = "a9144af2-ca23-56d9-984f-0d03f7b5ccf8"
+
+[compat]
+Dates = "1"
+FileIO = "1"
+JLD2 = "0.6.7"
+OpenSSL_jll = "3"
+Preferences = "1"
+julia = "1.10"
+libsodium_jll = "1.0.18"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
