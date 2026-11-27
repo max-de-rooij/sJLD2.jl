@@ -21,7 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['min', '1']          # 'min' = lowest Julia allowed by [compat] (1.10)
+        version: ['lts', '1']          # 'lts' = latest 1.10.x. Not 'min' (1.10.0): its bundled libopenlibm
+                                       # asks for an executable stack, which the runners' newer glibc refuses.
         os: [ubuntu-latest]
     env:
       JULIA_NUM_THREADS: 2             # the key-locking tests exercise concurrent use
