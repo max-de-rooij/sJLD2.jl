@@ -15,5 +15,4 @@ LocalPreferences.toml
 # Atomic-write temporaries
 .*.tmp-*
 
-DESIGN.md
 spike

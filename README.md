@@ -11,8 +11,8 @@ save_encrypted("participants.sjld2", Dict("table" => df, "notes" => notes))
 d = load_encrypted("participants.sjld2")   # finds the key on your USB stick, asks for the passphrase
 ```
 
-> **Status:** pre-release (v0.1). Tested on Windows with Julia 1.13; CI is configured for
-> Windows, macOS and Linux with Julia 1.10 and the latest release.
+> **Status:** pre-release (v0.1). Tested on Windows with Julia 1.13; CI currently runs on
+> Ubuntu with Julia 1.10 and the latest release.
 > Design and security rationale: [DESIGN.md](DESIGN.md).
 
 ## Installation

@@ -28,6 +28,16 @@ function check_new_target(dst, src, overwrite::Bool)
     isdir(dirname(abspath(dst))) || throw(ArgumentError("directory does not exist: $(dirname(abspath(dst)))"))
 end
 
+function verify_written_ciphertext(path::AbstractString, key::MasterKey, expected::Vector{UInt8})
+    written = unseal(read(path), key)
+    try
+        written == expected || error("verification of the encrypted copy failed; source was NOT removed")
+    finally
+        Sodium.memzero!(written)
+    end
+    return nothing
+end
+
 """
     shred_file(path; remove=true)
 
@@ -75,18 +85,12 @@ function encrypt_file(src::AbstractString, dst::AbstractString = default_encrypt
     try
         validate_jld2(plain, src)
         cipher = seal(plain, k; alg)
-        if remove_source
-            check = unseal(cipher, k)
-            identical = check == plain
-            Sodium.memzero!(check)
-            identical || error("verification of the encrypted copy failed; $src was NOT removed")
-        end
         atomic_write(dst, cipher; overwrite = true)
+        remove_source && verify_written_ciphertext(dst, k, plain)
     finally
         Sodium.memzero!(plain)
     end
     if remove_source
-        read_header(dst).key_id == k.id || error("verification of $dst failed; $src was NOT removed")
         shred_file(src)
         @info "sJLD2: encrypted to $(abspath(dst)); the original was overwritten and deleted (best effort — " *
               "copies may remain in backups, cloud-sync history or SSD spare blocks)."

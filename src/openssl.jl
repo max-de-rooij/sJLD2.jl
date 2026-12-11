@@ -173,6 +173,12 @@ function state()
     end
 end
 
+function with_state(f)
+    lock(LOCK) do
+        f(state())
+    end
+end
+
 function free_state!(st::State)
     ccall((:EVP_CIPHER_free, libcrypto), Cvoid, (Ptr{Cvoid},), st.gcm)
     ccall((:EVP_KDF_free, libcrypto), Cvoid, (Ptr{Cvoid},), st.kbkdf)
@@ -199,7 +205,7 @@ function __init_runtime__()
 end
 
 available() = try
-    state(); true
+    with_state(_ -> true)
 catch e
     e isa FIPSUnavailableError || rethrow()
     false
@@ -208,10 +214,11 @@ end
 # ---- primitives ----------------------------------------------------------------------------
 
 function rand!(p::Ptr{UInt8}, n::Integer)
-    st = state()
-    ccall((:RAND_bytes_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Cuint), st.libctx, p, n, 0) == 1 ||
-        error("OpenSSL DRBG failed: " * errors())
-    return nothing
+    with_state() do st
+        ccall((:RAND_bytes_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Cuint), st.libctx, p, n, 0) == 1 ||
+            error("OpenSSL DRBG failed: " * errors())
+        nothing
+    end
 end
 rand(n::Integer) = (v = Vector{UInt8}(undef, n); GC.@preserve v rand!(pointer(v), n); v)
 
@@ -233,15 +240,16 @@ SP 800-108 KDF in counter mode with HMAC-SHA-256 (OpenSSL "KBKDF", 32-bit counte
 separator and L field): K(i) = HMAC(key, [i]₃₂ ‖ label ‖ 0x00 ‖ context ‖ [L]₃₂).
 """
 function kbkdf!(out::Ptr{UInt8}, outlen, key::Ptr{UInt8}, keylen, label::Vector{UInt8}, context::Vector{UInt8})
-    st = state()
-    ps = [param(K_MODE, P_UTF8_STRING, pointer(V_COUNTER), sizeof(V_COUNTER)),
-          param(K_MAC, P_UTF8_STRING, pointer(V_HMAC), sizeof(V_HMAC)),
-          param(K_DIGEST, P_UTF8_STRING, pointer(V_SHA256), sizeof(V_SHA256)),
-          param(K_KEY, P_OCTET_STRING, key, keylen),
-          param(K_SALT, P_OCTET_STRING, pointer(label), length(label)),
-          param(K_INFO, P_OCTET_STRING, pointer(context), length(context)),
-          PARAM_END]
-    GC.@preserve label context ps kdf_derive!(st.kbkdf, out, outlen, ps, "KBKDF")
+    with_state() do st
+        ps = [param(K_MODE, P_UTF8_STRING, pointer(V_COUNTER), sizeof(V_COUNTER)),
+              param(K_MAC, P_UTF8_STRING, pointer(V_HMAC), sizeof(V_HMAC)),
+              param(K_DIGEST, P_UTF8_STRING, pointer(V_SHA256), sizeof(V_SHA256)),
+              param(K_KEY, P_OCTET_STRING, key, keylen),
+              param(K_SALT, P_OCTET_STRING, pointer(label), length(label)),
+              param(K_INFO, P_OCTET_STRING, pointer(context), length(context)),
+              PARAM_END]
+        GC.@preserve label context ps kdf_derive!(st.kbkdf, out, outlen, ps, "KBKDF")
+    end
 end
 
 """
@@ -250,15 +258,16 @@ end
 PBKDF2-HMAC-SHA-256 with SP 800-132 lower-bound checks enabled (pkcs5 = 0).
 """
 function pbkdf2!(out::Ptr{UInt8}, outlen, pass::Ptr{UInt8}, passlen, salt::Vector{UInt8}, iter::UInt64)
-    st = state()
-    it = Ref(iter); pk = Ref(Cint(0))
-    ps = [param(K_PASS, P_OCTET_STRING, pass, passlen),
-          param(K_SALT, P_OCTET_STRING, pointer(salt), length(salt)),
-          param(K_ITER, P_UNSIGNED, Base.unsafe_convert(Ptr{UInt64}, it), sizeof(UInt64)),
-          param(K_DIGEST, P_UTF8_STRING, pointer(V_SHA256), sizeof(V_SHA256)),
-          param(K_PKCS5, P_INTEGER, Base.unsafe_convert(Ptr{Cint}, pk), sizeof(Cint)),
-          PARAM_END]
-    GC.@preserve salt it pk ps kdf_derive!(st.pbkdf2, out, outlen, ps, "PBKDF2")
+    with_state() do st
+        it = Ref(iter); pk = Ref(Cint(0))
+        ps = [param(K_PASS, P_OCTET_STRING, pass, passlen),
+              param(K_SALT, P_OCTET_STRING, pointer(salt), length(salt)),
+              param(K_ITER, P_UNSIGNED, Base.unsafe_convert(Ptr{UInt64}, it), sizeof(UInt64)),
+              param(K_DIGEST, P_UTF8_STRING, pointer(V_SHA256), sizeof(V_SHA256)),
+              param(K_PKCS5, P_INTEGER, Base.unsafe_convert(Ptr{Cint}, pk), sizeof(Cint)),
+              PARAM_END]
+        GC.@preserve salt it pk ps kdf_derive!(st.pbkdf2, out, outlen, ps, "PBKDF2")
+    end
 end
 
 const GCM_IVBYTES = 12
@@ -285,32 +294,33 @@ provider's DRBG — FIPS 140-3 IG C.H, scenario 2). The generated IV is written 
 """
 function gcm_encrypt!(iv::Ptr{UInt8}, c::Ptr{UInt8}, tag::Ptr{UInt8}, m::Ptr{UInt8}, mlen::Integer,
                       aad::Vector{UInt8}, key::Ptr{UInt8})
-    st = state()
-    mlen <= typemax(Cint) || throw(ArgumentError("chunk too large"))
-    cc = ccall((:EVP_CIPHER_CTX_new, libcrypto), Ptr{Cvoid}, ())
-    cc == C_NULL && throw(OutOfMemoryError())
-    try
-        outl = Ref{Cint}(0)
-        ok = ccall((:EVP_EncryptInit_ex2, libcrypto), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cvoid}),
-                   cc, st.gcm, key, C_NULL, C_NULL) == 1
-        ok = ok && ccall((:EVP_EncryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
-                         cc, C_NULL, outl, aad, length(aad)) == 1
-        if ok && mlen > 0
-            ok = ccall((:EVP_EncryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
-                       cc, c, outl, m, mlen) == 1 && outl[] == mlen
+    with_state() do st
+        mlen <= typemax(Cint) || throw(ArgumentError("chunk too large"))
+        cc = ccall((:EVP_CIPHER_CTX_new, libcrypto), Ptr{Cvoid}, ())
+        cc == C_NULL && throw(OutOfMemoryError())
+        try
+            outl = Ref{Cint}(0)
+            ok = ccall((:EVP_EncryptInit_ex2, libcrypto), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cvoid}),
+                       cc, st.gcm, key, C_NULL, C_NULL) == 1
+            ok = ok && ccall((:EVP_EncryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
+                             cc, C_NULL, outl, aad, length(aad)) == 1
+            if ok && mlen > 0
+                ok = ccall((:EVP_EncryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
+                           cc, c, outl, m, mlen) == 1 && outl[] == mlen
+            end
+            ok = ok && ccall((:EVP_EncryptFinal_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}),
+                             cc, c + mlen, outl) == 1 && outl[] == 0
+            ok = ok && ccall((:EVP_CIPHER_CTX_ctrl, libcrypto), Cint, (Ptr{Cvoid}, Cint, Cint, Ptr{UInt8}),
+                             cc, CTRL_AEAD_GET_TAG, GCM_TAGBYTES, tag) == 1
+            ok = ok && ccall((:EVP_CIPHER_CTX_get_updated_iv, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
+                             cc, iv, GCM_IVBYTES) == 1
+            ok || error("OpenSSL AES-256-GCM encryption failed: " * errors())
+            iv_generated(cc) || error("OpenSSL did not generate the GCM IV internally; refusing to continue")
+        finally
+            ccall((:EVP_CIPHER_CTX_free, libcrypto), Cvoid, (Ptr{Cvoid},), cc)   # cleanses key schedule
         end
-        ok = ok && ccall((:EVP_EncryptFinal_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}),
-                         cc, c + mlen, outl) == 1 && outl[] == 0
-        ok = ok && ccall((:EVP_CIPHER_CTX_ctrl, libcrypto), Cint, (Ptr{Cvoid}, Cint, Cint, Ptr{UInt8}),
-                         cc, CTRL_AEAD_GET_TAG, GCM_TAGBYTES, tag) == 1
-        ok = ok && ccall((:EVP_CIPHER_CTX_get_updated_iv, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-                         cc, iv, GCM_IVBYTES) == 1
-        ok || error("OpenSSL AES-256-GCM encryption failed: " * errors())
-        iv_generated(cc) || error("OpenSSL did not generate the GCM IV internally; refusing to continue")
-    finally
-        ccall((:EVP_CIPHER_CTX_free, libcrypto), Cvoid, (Ptr{Cvoid},), cc)   # cleanses key schedule
+        nothing
     end
-    return nothing
 end
 
 """
@@ -321,28 +331,29 @@ wipe whatever was written to `m`).
 """
 function gcm_decrypt!(m::Ptr{UInt8}, c::Ptr{UInt8}, clen::Integer, tag::Ptr{UInt8}, iv::Ptr{UInt8},
                       aad::Vector{UInt8}, key::Ptr{UInt8})
-    st = state()
-    clen <= typemax(Cint) || return false
-    cc = ccall((:EVP_CIPHER_CTX_new, libcrypto), Ptr{Cvoid}, ())
-    cc == C_NULL && throw(OutOfMemoryError())
-    try
-        outl = Ref{Cint}(0)
-        ok = ccall((:EVP_DecryptInit_ex2, libcrypto), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cvoid}),
-                   cc, st.gcm, key, iv, C_NULL) == 1
-        ok = ok && ccall((:EVP_DecryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
-                         cc, C_NULL, outl, aad, length(aad)) == 1
-        if ok && clen > 0
-            ok = ccall((:EVP_DecryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
-                       cc, m, outl, c, clen) == 1 && outl[] == clen
+    with_state() do st
+        clen <= typemax(Cint) || return false
+        cc = ccall((:EVP_CIPHER_CTX_new, libcrypto), Ptr{Cvoid}, ())
+        cc == C_NULL && throw(OutOfMemoryError())
+        try
+            outl = Ref{Cint}(0)
+            ok = ccall((:EVP_DecryptInit_ex2, libcrypto), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cvoid}),
+                       cc, st.gcm, key, iv, C_NULL) == 1
+            ok = ok && ccall((:EVP_DecryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
+                             cc, C_NULL, outl, aad, length(aad)) == 1
+            if ok && clen > 0
+                ok = ccall((:EVP_DecryptUpdate, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}, Ptr{UInt8}, Cint),
+                           cc, m, outl, c, clen) == 1 && outl[] == clen
+            end
+            ok = ok && ccall((:EVP_CIPHER_CTX_ctrl, libcrypto), Cint, (Ptr{Cvoid}, Cint, Cint, Ptr{UInt8}),
+                             cc, CTRL_AEAD_SET_TAG, GCM_TAGBYTES, tag) == 1
+            ok = ok && ccall((:EVP_DecryptFinal_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}),
+                             cc, m + clen, outl) == 1
+            ok || ccall((:ERR_clear_error, libcrypto), Cvoid, ())
+            return ok
+        finally
+            ccall((:EVP_CIPHER_CTX_free, libcrypto), Cvoid, (Ptr{Cvoid},), cc)
         end
-        ok = ok && ccall((:EVP_CIPHER_CTX_ctrl, libcrypto), Cint, (Ptr{Cvoid}, Cint, Cint, Ptr{UInt8}),
-                         cc, CTRL_AEAD_SET_TAG, GCM_TAGBYTES, tag) == 1
-        ok = ok && ccall((:EVP_DecryptFinal_ex, libcrypto), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Cint}),
-                         cc, m + clen, outl) == 1
-        ok || ccall((:ERR_clear_error, libcrypto), Cvoid, ())
-        return ok
-    finally
-        ccall((:EVP_CIPHER_CTX_free, libcrypto), Cvoid, (Ptr{Cvoid},), cc)
     end
 end
 

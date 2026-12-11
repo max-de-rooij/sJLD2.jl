@@ -1,6 +1,11 @@
 # Secret bytes kept in libsodium's guarded heap: mlock'ed (not swapped), surrounded by guard
 # pages, inaccessible (PROT_NONE) except inside `with_access`, and zeroed when freed.
 
+function check_mprotect_result(rc::Cint, action::Symbol)
+    rc == 0 || error("libsodium sodium_mprotect_$action failed")
+    return nothing
+end
+
 """
     SecureBytes(n)
 
@@ -19,7 +24,12 @@ mutable struct SecureBytes
         p = Sodium.malloc(len)
         p == C_NULL && throw(OutOfMemoryError())
         Sodium.memzero!(p, len)
-        Sodium.mprotect_noaccess(p)
+        try
+            check_mprotect_result(Sodium.mprotect_noaccess(p), :noaccess)
+        catch
+            Sodium.free(p)
+            rethrow()
+        end
         s = new(p, Int(len), 0, ReentrantLock(), time())
         finalizer(_free!, s)
         return s
@@ -73,23 +83,39 @@ function with_access(f, s::SecureBytes; write::Bool = false)
         iswiped(s) && throw(KeyLockedError())
         s.last_used = time()
         if write
-            Sodium.mprotect_readwrite(s.ptr)
+            check_mprotect_result(Sodium.mprotect_readwrite(s.ptr), :readwrite)
         elseif s.nopen == 0
-            Sodium.mprotect_readonly(s.ptr)
+            check_mprotect_result(Sodium.mprotect_readonly(s.ptr), :readonly)
         end
         s.nopen += 1
-        try
-            return f(s.ptr)
-        finally
-            s.last_used = time()
-            s.nopen -= 1
-            if s.nopen == 0
-                Sodium.mprotect_noaccess(s.ptr)
-            elseif write
-                Sodium.mprotect_readonly(s.ptr)   # restore the enclosing read-only access
-            end
+        result = try
+            f(s.ptr)
+        catch err
+            restore_access!(s, write; pending = CapturedException(err, catch_backtrace()))
+            rethrow()
         end
+        restore_access!(s, write)
+        return result
     end
+end
+
+# Close one level of `with_access` (caller holds `s.lock`). If re-protecting fails while `f`'s
+# exception (`pending`) is propagating, throw both — the protection failure first — so neither is lost.
+function restore_access!(s::SecureBytes, write::Bool; pending::Union{Nothing,CapturedException} = nothing,
+                         noaccess = Sodium.mprotect_noaccess, readonly = Sodium.mprotect_readonly)
+    s.last_used = time()
+    s.nopen -= 1
+    try
+        if s.nopen == 0
+            check_mprotect_result(noaccess(s.ptr), :noaccess)
+        elseif write
+            check_mprotect_result(readonly(s.ptr), :readonly)   # restore the enclosing read-only access
+        end
+    catch e
+        pending === nothing && rethrow()
+        throw(CompositeException([CapturedException(e, catch_backtrace()), pending]))
+    end
+    return nothing
 end
 
 """

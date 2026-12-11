@@ -104,6 +104,31 @@ end
     @test_throws KeyLockedError with_access(identity, s)
     wipe!(s)                                      # idempotent
     @test_throws ArgumentError SecureBytes(0)
+    @test sJLD2.check_mprotect_result(Cint(0), :noaccess) === nothing
+    @test_throws ErrorException sJLD2.check_mprotect_result(Cint(-1), :noaccess)
+
+    # An exception from `f` propagates unchanged and access is still revoked afterwards
+    s = SecureBytes(16)
+    @test_throws DomainError with_access(_ -> throw(DomainError(1)), s)
+    @test s.nopen == 0
+    @test with_access(p -> unsafe_load(p), s) == 0x00
+
+    # A failed re-protect must not mask `f`'s exception: both are reported, protection failure first
+    failing = _ -> Cint(-1)
+    s.nopen = 1                                   # as if inside one `with_access` level
+    pending = CapturedException(DomainError(1), backtrace())
+    err = try sJLD2.restore_access!(s, false; pending, noaccess = failing); nothing catch e; e end
+    @test err isa CompositeException
+    @test length(err.exceptions) == 2
+    @test err.exceptions[1].ex isa ErrorException && occursin("noaccess", err.exceptions[1].ex.msg)
+    @test err.exceptions[2].ex isa DomainError
+    @test s.nopen == 0
+    # Without a pending exception the protection failure itself is thrown
+    s.nopen = 2                                   # nested: closing a write level restores read-only
+    @test_throws ErrorException sJLD2.restore_access!(s, true; readonly = failing)
+    @test s.nopen == 1
+    s.nopen = 0
+    wipe!(s)
 end
 
 @testset "known-answer vectors (cross-checked with Python hashlib/hmac)" begin
@@ -335,6 +360,18 @@ end
                 @test_throws FIPSUnavailableError unseal(c, kf)
                 @test_throws FIPSUnavailableError create_keyfile(joinpath(dir, "x"), "x", secret("x"^20); suite = :fips, kdf = WEAK[:fips])
                 @test_throws FIPSUnavailableError unlock_keyfile(joinpath(dir, "f.sjld2key"), secret("test passphrase 123"))
+            end
+
+            @testset "FIPS operations hold the state lock" begin
+                sJLD2.configure_fips!(mode = :nonvalidated)
+                mode = OSSL.with_state() do st
+                    @test islocked(OSSL.LOCK)
+                    st.mode
+                end
+                @test mode === :nonvalidated
+                @test !islocked(OSSL.LOCK)
+                sJLD2.configure_fips!(mode = :nonvalidated)
+                @test sJLD2.fips_status().available
             end
             sJLD2.configure_fips!(config = joinpath(dir, "missing.cnf"))
             @test occursin("not found", sJLD2.fips_status().error)
@@ -942,6 +979,21 @@ end
             p = encrypt_file(f("tmp.jld2"); key = k, remove_source = true)
             @test !isfile(f("tmp.jld2"))
             @test load_encrypted(p, "x") == content["x"]
+
+            expected = read(p)
+            ciphertext = seal(expected, k)
+            write(f("verify.sjld2"), ciphertext)
+            @test sJLD2.verify_written_ciphertext(f("verify.sjld2"), k, expected) === nothing
+            corrupted = read(f("verify.sjld2"))
+            corrupted[end] ⊻= 0x01
+            write(f("verify.sjld2"), corrupted)
+            @test_throws DecryptionError sJLD2.verify_written_ciphertext(f("verify.sjld2"), k, expected)
+            # Authentic ciphertext that decrypts to different bytes is rejected, too
+            write(f("verify.sjld2"), ciphertext)
+            other = copy(expected); other[1] ⊻= 0x01
+            err = try sJLD2.verify_written_ciphertext(f("verify.sjld2"), k, other); nothing catch e; e end
+            @test err isa ErrorException && occursin("source was NOT removed", err.msg)
+
             # shred_file overwrites with zeros before deleting
             write(f("shred.bin"), rand(UInt8, 3_000_000))
             sJLD2.shred_file(f("shred.bin"); remove = false)
